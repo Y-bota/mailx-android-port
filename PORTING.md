@@ -68,9 +68,9 @@ MailX 桌面端由三块组成：Rust 核心 `core`、Tauri 宿主 `desktop`、R
 
 ## 7. 构建
 
-CI：推送到任意分支 → Actions `Android APK`（ubuntu，约 30 分钟）→ 产物 `mailx-android-debug`（**未签名** APK）。
+CI：在 Actions 里手动 Run `Android`，或把改动推到 `android` 分支（workflow_dispatch + `push: branches: [android]`）。ubuntu 机器，约 30 分钟，产物 `mailx-android-debug`（**未签名** APK）。
 
-本地需要 JDK 17+、Android SDK（platform 35、build-tools 35.0.0）、NDK `27.0.12077973`、Rust 1.94、bun：
+本地需要 JDK 17–21、Android SDK（platform 35、build-tools 35.0.0）、NDK `27.0.12077973`、Rust 1.94、bun：
 
 ```bash
 bun install --frozen-lockfile
