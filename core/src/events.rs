@@ -1,0 +1,446 @@
+//! Everything the core tells its host without being asked, through one sink.
+//!
+//! A host implements [`EventSink`] once and decides where each event goes: the
+//! desktop forwards sync and write-back events to its window and turns new mail
+//! into system notifications; a server host could post the same new-mail event
+//! to a webhook. Delivery is a hint, never a source of truth: a missed event
+//! only means a missed refresh or notice, so sinks must return quickly and may
+//! drop what they cannot deliver.
+use std::sync::Arc;
+
+use serde::Serialize;
+use ts_rs::TS;
+
+use crate::mail::{MailAddress, PreviewState};
+use crate::send::types::{DraftChanged, OutboxChanged};
+use crate::settings::NotificationSettings;
+use crate::sync::backfill::AccountBackfillTask;
+use crate::sync::manager::{AccountSyncState, FlagWriteBack, MessagesDeleted, MessagesMoved};
+
+/// Maximum message details used in the ordinary notification summary.
+pub const NEW_MAIL_DETAILS: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "camelCase")]
+pub enum CoreEvent {
+    /// A local account and its data were removed; every account picker refetches.
+    AccountRemoved(crate::accounts::types::AccountRemoval),
+    /// An account's sync state changed; readers refetch on new revisions.
+    Sync(AccountSyncState),
+    /// Historical backfill task list changed (started, progressed, paused, failed, or finished).
+    Backfill(Vec<AccountBackfillTask>),
+    /// A read / starred write-back round finished.
+    FlagWriteBack(FlagWriteBack),
+    /// Local flags or archive state changed; all mailbox views refetch.
+    MailStateChanged(MailStateChanged),
+    /// A write-back round deleted messages on the server or gave deletions
+    /// back; lists of the account refetch.
+    Deletions(MessagesDeleted),
+    /// A write-back round moved messages to another folder on the server or
+    /// gave moves back; lists of the account refetch.
+    Moves(MessagesMoved),
+    /// List previews arrived (or were given up on) for rows on screen.
+    Previews(EmailPreviews),
+    /// Unread mail arrived in an inbox since the last completed sync round.
+    NewMail(NewMail),
+    /// One or more snoozed inbox messages reached their reminder time and woke back into Inbox.
+    SnoozeDue(SnoozeDue),
+    /// A send queue item changed state (queued, sending, accepted, ...).
+    Outbox(OutboxChanged),
+    /// A draft was locked, unlocked or deleted by the send queue.
+    DraftChanged(DraftChanged),
+    /// An account's local sent copies changed (a copy was removed from this
+    /// device); lists showing its Sent folder refetch.
+    SentCopies(SentCopiesChanged),
+    /// Progress of a built-in assistant run: state changes, streamed text and
+    /// tool activity. `seq` increases per run; a missed event is recovered
+    /// from `Assistant::snapshot`.
+    Assistant(crate::assistant::AssistantEvent),
+    /// Saved assistant conversations changed (a turn was saved, one was
+    /// deleted, or an account's were removed); the history list refetches.
+    AssistantConversationsChanged(crate::assistant::ConversationsChanged),
+}
+
+/// Origin is selected by the trusted caller, never from mail content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum MailChangeSource {
+    User,
+    Mcp,
+    Ai,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum MailStateChangeKind {
+    Flags,
+    Archive,
+    Unarchive,
+    UndoArchive,
+    Snooze,
+    Unsnooze,
+    UndoSnooze,
+    SnoozeAwakened,
+}
+
+/// Local change hints. Email IDs are bounded to 500; invalidate the account's
+/// lists and any open detail even if its ID was not included in the hints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MailStateChanged {
+    pub account_ids: Vec<String>,
+    pub email_ids: Vec<String>,
+    pub source: MailChangeSource,
+    pub kind: MailStateChangeKind,
+    pub changed_count: u32,
+    /// A short-lived, one-use capability delivered only to the trusted UI.
+    pub undo_token: Option<String>,
+}
+
+/// Which account's local sent copies changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SentCopiesChanged {
+    pub account_id: String,
+}
+
+/// Receives every event. Called on the core's worker threads.
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: &CoreEvent);
+
+    /// Optional host diagnostics, kept separate from UI event payloads.
+    fn diagnostics(&self) -> Option<crate::diagnostics::DiagnosticSink> {
+        None
+    }
+}
+
+impl<F: Fn(&CoreEvent) + Send + Sync> EventSink for F {
+    fn emit(&self, event: &CoreEvent) {
+        self(event)
+    }
+}
+
+pub type Events = Arc<dyn EventSink>;
+
+/// A batch of finished partial fetches. Not an authoritative record: the list
+/// merges it into rows it already shows, and a reload returns the same data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailPreviews {
+    pub items: Vec<EmailPreviewItem>,
+}
+
+/// One message's outcome: `ready` carries the excerpt, `failed` an empty text
+/// that will not be retried until the full body is downloaded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailPreviewItem {
+    pub email_id: String,
+    pub preview: String,
+    pub preview_state: PreviewState,
+}
+
+/// New unread mail in one account's inbox, found by one sync round. Mail that
+/// was already there (a first sync, a rebuilt folder, older mail filled in
+/// later) is never reported, and neither is mail read elsewhere meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMail {
+    pub account_id: String,
+    pub account_name: String,
+    /// Every new message, including those not described below.
+    #[ts(type = "number")]
+    pub count: u32,
+    /// All arrivals in this sync round, newest first, so a host can identify
+    /// verification mail before grouping. Empty when previews are turned off.
+    pub messages: Vec<NewMailMessage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMailMessage {
+    pub email_id: String,
+    pub from: MailAddress,
+    pub subject: String,
+    /// RFC 3339 timestamp.
+    pub received_at: String,
+}
+
+/// One snoozed inbox message whose reminder time has arrived.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SnoozeDueItem {
+    pub email_id: String,
+    pub account_id: String,
+    pub account_name: String,
+    pub from: MailAddress,
+    pub subject: String,
+}
+
+/// One or more snoozed messages woke back into Inbox together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SnoozeDue {
+    #[ts(type = "number")]
+    pub count: u32,
+    pub items: Vec<SnoozeDueItem>,
+}
+
+impl SnoozeDue {
+    /// Filters items under the user's notification settings for desktop delivery.
+    /// Returns `None` when notifications are disabled or every due item belongs
+    /// to a muted account.
+    pub fn for_delivery(&self, settings: &NotificationSettings) -> Option<SnoozeDue> {
+        if !settings.enabled || self.count == 0 {
+            return None;
+        }
+        let mut items: Vec<SnoozeDueItem> = self
+            .items
+            .iter()
+            .filter(|item| !settings.muted_accounts.contains(&item.account_id))
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+        if !settings.show_preview {
+            for item in &mut items {
+                item.email_id.clear();
+                item.from.name = None;
+                item.from.address.clear();
+                item.subject.clear();
+            }
+        }
+        Some(SnoozeDue { count, items })
+    }
+
+    pub fn summary_localized(
+        &self,
+        show_preview: bool,
+        locale: crate::SupportedLocale,
+    ) -> (String, String) {
+        let title = locale.snooze_due_title();
+        if !show_preview {
+            return (title, locale.snooze_due_count(self.count));
+        }
+        match self.items.as_slice() {
+            [item] if self.count == 1 => {
+                let from = item
+                    .from
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&item.from.address);
+                let subject = item.subject.trim();
+                let subject = if subject.is_empty() {
+                    locale.no_subject()
+                } else {
+                    subject.to_owned()
+                };
+                let body = if from.is_empty() {
+                    subject
+                } else {
+                    locale.snooze_due_single(from, &subject)
+                };
+                (title, body)
+            }
+            _ => (title, locale.snooze_due_count(self.count)),
+        }
+    }
+}
+
+impl NewMail {
+    /// What may leave the core under the user's notification settings, for
+    /// every host alike: `None` when notifications are off or the account is
+    /// muted; without sender and subject when previews are off.
+    pub fn for_delivery(&self, settings: &NotificationSettings) -> Option<NewMail> {
+        if !settings.enabled
+            || self.count == 0
+            || settings.muted_accounts.contains(&self.account_id)
+        {
+            return None;
+        }
+        let mut delivered = self.clone();
+        if !settings.show_preview {
+            delivered.messages.clear();
+        }
+        Some(delivered)
+    }
+
+    /// The notification text, the same wherever it is shown: one message names
+    /// its sender and subject, several are summed up per account.
+    pub fn summary(&self) -> (String, String) {
+        self.summary_localized(crate::SupportedLocale::ZhCn)
+    }
+
+    pub fn summary_localized(&self, locale: crate::SupportedLocale) -> (String, String) {
+        match self.messages.as_slice() {
+            [message] if self.count == 1 => {
+                let from = message
+                    .from
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&message.from.address);
+                let subject = message.subject.trim();
+                (
+                    if from.is_empty() {
+                        self.account_name.clone()
+                    } else {
+                        from.to_owned()
+                    },
+                    if subject.is_empty() {
+                        locale.no_subject()
+                    } else {
+                        subject.to_owned()
+                    },
+                )
+            }
+            [] => (self.account_name.clone(), locale.new_mail(self.count)),
+            messages => {
+                let mut senders: Vec<&str> = Vec::new();
+                for message in messages.iter().take(NEW_MAIL_DETAILS) {
+                    let sender = message
+                        .from
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&message.from.address);
+                    if !sender.is_empty() && !senders.contains(&sender) {
+                        senders.push(sender);
+                    }
+                }
+                let body = if senders.is_empty() {
+                    locale.new_mail(self.count)
+                } else {
+                    locale.new_mail_from(
+                        self.count,
+                        &senders.join("、"),
+                        self.count as usize > senders.len(),
+                    )
+                };
+                (self.account_name.clone(), body)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_arrivals_are_available_but_summary_remains_bounded() {
+        let messages = (0..6)
+            .map(|i| {
+                message(
+                    &i.to_string(),
+                    Some(&format!("Sender{i}")),
+                    "sender@example.test",
+                    "Subject",
+                )
+            })
+            .collect();
+        let mail = mail(6, messages);
+        assert_eq!(
+            mail.for_delivery(&NotificationSettings::default())
+                .unwrap()
+                .messages
+                .len(),
+            6
+        );
+        let (_, body) = mail.summary();
+        assert!(body.contains("Sender0") && body.contains("Sender2"));
+        assert!(!body.contains("Sender3"));
+    }
+
+    fn message(id: &str, name: Option<&str>, address: &str, subject: &str) -> NewMailMessage {
+        NewMailMessage {
+            email_id: id.into(),
+            from: MailAddress {
+                name: name.map(Into::into),
+                address: address.into(),
+            },
+            subject: subject.into(),
+            received_at: "2026-10-22T08:00:00.000Z".into(),
+        }
+    }
+
+    fn mail(count: u32, messages: Vec<NewMailMessage>) -> NewMail {
+        NewMail {
+            account_id: "a1".into(),
+            account_name: "工作".into(),
+            count,
+            messages,
+        }
+    }
+
+    #[test]
+    fn one_message_names_its_sender_and_subject() {
+        let one = mail(1, vec![message("e", Some("Lin"), "lin@x.io", " 周报 ")]);
+        assert_eq!(one.summary(), ("Lin".into(), "周报".into()));
+        let bare = mail(1, vec![message("e", Some(" "), "lin@x.io", "")]);
+        assert_eq!(bare.summary(), ("lin@x.io".into(), "（无主题）".into()));
+    }
+
+    #[test]
+    fn several_messages_are_summed_up_per_account_without_repeating_senders() {
+        let many = mail(
+            5,
+            vec![
+                message("1", Some("Lin"), "lin@x.io", "a"),
+                message("2", None, "ci@github.com", "b"),
+                message("3", Some("Lin"), "lin@x.io", "c"),
+            ],
+        );
+        assert_eq!(
+            many.summary(),
+            (
+                "工作".into(),
+                "5 封新邮件，来自 Lin、ci@github.com 等".into()
+            )
+        );
+        let exact = mail(
+            2,
+            vec![
+                message("1", Some("A"), "a@x.io", "a"),
+                message("2", Some("B"), "b@x.io", "b"),
+            ],
+        );
+        assert_eq!(exact.summary().1, "2 封新邮件，来自 A、B");
+    }
+
+    #[test]
+    fn delivery_honors_the_switch_muted_accounts_and_hidden_previews() {
+        let one = mail(1, vec![message("e", Some("Lin"), "lin@x.io", "周报")]);
+        let settings = NotificationSettings::default();
+        assert_eq!(one.for_delivery(&settings), Some(one.clone()));
+
+        let off = NotificationSettings {
+            enabled: false,
+            ..NotificationSettings::default()
+        };
+        assert_eq!(one.for_delivery(&off), None);
+
+        let muted = NotificationSettings {
+            muted_accounts: vec!["a1".into()],
+            ..NotificationSettings::default()
+        };
+        assert_eq!(one.for_delivery(&muted), None);
+
+        let private = NotificationSettings {
+            show_preview: false,
+            ..NotificationSettings::default()
+        };
+        let hidden = one.for_delivery(&private).unwrap();
+        assert!(hidden.messages.is_empty());
+        // Nothing about the sender or subject is left in what goes out.
+        let text = serde_json::to_string(&hidden).unwrap();
+        assert!(!text.contains("Lin") && !text.contains("周报"), "{text}");
+        assert_eq!(hidden.summary(), ("工作".into(), "1 封新邮件".into()));
+    }
+}

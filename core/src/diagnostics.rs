@@ -1,0 +1,296 @@
+//! Host-supplied diagnostics containing only typed events and aggregate data.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::SyncFailureCode;
+
+/// The host owns persistence. Callbacks run inline and should return quickly.
+pub type DiagnosticSink = Arc<dyn Fn(DiagnosticEvent) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticBackend {
+    Imap,
+    Exchange,
+    Pop3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DiagnosticContext {
+    /// An opaque, process-local account identifier.
+    pub account: u64,
+    pub round: u64,
+    pub backend: DiagnosticBackend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImapSearchKind {
+    Since,
+    Flagged,
+    History,
+    Unseen,
+    Uids,
+    /// Finding a moved message in its new folder by `Message-ID`.
+    Moved,
+    /// Checking whether a previous APPEND already saved the message.
+    SentCopy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImapFlagsPhase {
+    Initial,
+    Retry,
+}
+
+/// How far the main window's page got. A page that never reaches `Finished`
+/// never rendered; one that never reaches [`DiagnosticEvent::UiBoot`] did not
+/// run the interface at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowLoadStage {
+    Started,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImapDiagnosticOutcome {
+    Complete,
+    Incomplete,
+    EmptyFromSelection,
+    /// SEARCH completed with only a tagged OK in a folder not known to be
+    /// empty; read as no matches.
+    EmptyWithoutData,
+    MissingEnumeration,
+    InvalidEnumeration,
+    UnrequestedUids,
+    Rejected,
+    Mailbox,
+    Transport,
+    Timeout,
+    Protocol,
+    Policy,
+    Authentication,
+    Unsupported,
+    TooLarge,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DiagnosticEvent {
+    Startup,
+    StartupReady,
+    StartupFailure {
+        code: crate::ErrorCode,
+    },
+    /// The main window's WebView was created. `elapsed_ms` counts from the
+    /// moment the host asked for the window, so a large value means WebView2
+    /// itself was slow rather than the page.
+    WindowBuild {
+        elapsed_ms: u64,
+    },
+    /// The main window's document began or finished loading. Missing events
+    /// tell a blank window apart from a broken page. `elapsed_ms` counts from
+    /// the same moment as [`DiagnosticEvent::WindowBuild`].
+    WindowLoad {
+        stage: WindowLoadStage,
+        elapsed_ms: u64,
+    },
+    /// The main window's WebView could not be built at all.
+    WindowBuildFailed {
+        code: crate::ErrorCode,
+    },
+    /// The document never began loading within the grace period, so the window
+    /// is rebuilt from scratch; `attempt` counts rebuilds already made.
+    WindowLoadStalled {
+        attempt: u32,
+    },
+    /// Rebuilding a stalled window did not help and no further attempt is made.
+    WindowLoadFailed {
+        attempt: u32,
+    },
+    /// The main thread ran a task queued when the window was created. A large
+    /// `elapsed_ms` means the host thread was blocked, not WebView2.
+    UiThreadReady {
+        elapsed_ms: u64,
+    },
+    /// The interface made its first call into the host, so its document was
+    /// running. A blank window has no such event.
+    UiBoot,
+    /// A close arrived while the interface had never reported itself ready, so
+    /// the window was closed without asking it. Only a blank window does this.
+    CloseWithoutUi,
+    SyncFailure {
+        context: DiagnosticContext,
+        code: SyncFailureCode,
+        will_retry: bool,
+    },
+    SyncRetry {
+        context: DiagnosticContext,
+        delay_ms: u64,
+    },
+    SyncRecovery {
+        context: DiagnosticContext,
+    },
+    ImapSearch {
+        context: DiagnosticContext,
+        kind: ImapSearchKind,
+        outcome: ImapDiagnosticOutcome,
+        requested: Option<usize>,
+        matches: usize,
+        selected_empty: Option<bool>,
+        exists_changed: bool,
+        uid_validity_changed: bool,
+        esearch_advertised: bool,
+        imap4rev2_advertised: bool,
+    },
+    ImapFlags {
+        context: DiagnosticContext,
+        phase: ImapFlagsPhase,
+        outcome: ImapDiagnosticOutcome,
+        requested: usize,
+        returned: usize,
+    },
+    /// A panic anywhere in the process, including ones an add-on caught and
+    /// recovered from. Only the source location: the message can quote mail.
+    Panic {
+        location: String,
+    },
+    /// A part of the interface failed to render and was replaced by its fallback.
+    UiFailure {
+        area: UiArea,
+    },
+    /// An optional automatic clipboard operation failed. No code or mail data.
+    VerificationCodeCopyFailure {
+        code: crate::ErrorCode,
+    },
+    ReceivedAsFailure {
+        code: crate::ErrorCode,
+    },
+    /// Unretired orphan blobs found at startup and moved into `blobs/orphans/<YYYYMMDD>/`.
+    OrphanBlobsQuarantined {
+        count: usize,
+    },
+    /// A `local_only` message row was observed without a `ready` body.
+    LocalBodyUnavailable,
+    /// An `authoritative` message's raw MIME blob was missing or failed SHA-256 verification.
+    AuthoritativeBodyCorrupt,
+}
+
+/// Interface areas that report their own render failures. Names only, so a
+/// report never carries mail content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub enum UiArea {
+    App,
+    ReadingPane,
+    Summary,
+    ActionItems,
+    VerificationCode,
+    Translation,
+    ImageStatus,
+    ProviderHelp,
+    Assistant,
+}
+
+/// Runs an optional add-on of reading (quote folding, date detection, calendar
+/// invites, ...). A panic inside it yields `fallback()` instead, so the email
+/// still shows without the add-on. The host's panic hook records where it was.
+pub fn addon<T>(run: impl FnOnce() -> T, fallback: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| fallback())
+}
+
+/// `file:line:column` relative to the crate, without the build machine's paths.
+pub fn panic_location(file: &str, line: u32, column: u32) -> String {
+    let file = file.replace('\\', "/");
+    let relative = match file.rfind("/src/") {
+        Some(src) if file.starts_with('/') || file.contains(':') => {
+            let start = file[..src].rfind('/').map_or(0, |slash| slash + 1);
+            &file[start..]
+        }
+        _ => file.as_str(),
+    };
+    format!("{relative}:{line}:{column}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addon_failures_fall_back() {
+        assert_eq!(addon(|| 1, || 0), 1);
+        assert_eq!(addon(|| -> i32 { panic!("addon bug") }, || 0), 0);
+    }
+
+    #[test]
+    fn window_events_stay_typed_and_named() {
+        assert_eq!(
+            serde_json::to_value(DiagnosticEvent::WindowBuild { elapsed_ms: 12 }).unwrap(),
+            serde_json::json!({"event": "window_build", "elapsed_ms": 12})
+        );
+        assert_eq!(
+            serde_json::to_value(DiagnosticEvent::WindowLoad {
+                stage: WindowLoadStage::Started,
+                elapsed_ms: 3,
+            })
+            .unwrap(),
+            serde_json::json!({"event": "window_load", "stage": "started", "elapsed_ms": 3})
+        );
+        assert_eq!(
+            serde_json::to_value(DiagnosticEvent::WindowLoad {
+                stage: WindowLoadStage::Finished,
+                elapsed_ms: 4,
+            })
+            .unwrap(),
+            serde_json::json!({"event": "window_load", "stage": "finished", "elapsed_ms": 4})
+        );
+        assert_eq!(
+            serde_json::to_value(DiagnosticEvent::WindowLoadStalled { attempt: 1 }).unwrap(),
+            serde_json::json!({"event": "window_load_stalled", "attempt": 1})
+        );
+        assert_eq!(
+            serde_json::to_value(DiagnosticEvent::WindowLoadFailed { attempt: 2 }).unwrap(),
+            serde_json::json!({"event": "window_load_failed", "attempt": 2})
+        );
+        assert_eq!(
+            serde_json::to_value(DiagnosticEvent::UiThreadReady { elapsed_ms: 900 }).unwrap(),
+            serde_json::json!({"event": "ui_thread_ready", "elapsed_ms": 900})
+        );
+        assert_eq!(
+            serde_json::to_value(DiagnosticEvent::UiBoot).unwrap(),
+            serde_json::json!({"event": "ui_boot"})
+        );
+        assert_eq!(
+            serde_json::to_value(DiagnosticEvent::WindowBuildFailed {
+                code: crate::ErrorCode::Internal
+            })
+            .unwrap(),
+            serde_json::json!({"event": "window_build_failed", "code": "internal"})
+        );
+    }
+
+    #[test]
+    fn panic_locations_drop_machine_paths() {
+        assert_eq!(
+            panic_location("core/src/mail/calendar.rs", 105, 20),
+            "core/src/mail/calendar.rs:105:20"
+        );
+        assert_eq!(
+            panic_location(
+                "/Users/someone/.cargo/registry/src/index/mail-parser-0.11.9/src/parsers/mime.rs",
+                3,
+                1
+            ),
+            "mail-parser-0.11.9/src/parsers/mime.rs:3:1"
+        );
+        assert_eq!(
+            panic_location("C:\\Users\\someone\\MailX\\core\\src\\app.rs", 7, 2),
+            "core/src/app.rs:7:2"
+        );
+    }
+}

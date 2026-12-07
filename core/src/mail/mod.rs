@@ -1,0 +1,725 @@
+//! Mail read contract shared by local storage and host adapters. Folder and
+//! per-folder header queries and cached body metadata are available. HTML and
+//! inline resources remain behind the host-isolated body protocol.
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+pub mod action_detect;
+pub mod action_items;
+pub mod calendar;
+pub(crate) mod compatibility;
+pub mod filename;
+pub(crate) mod mbox;
+pub mod preview;
+pub mod render;
+pub mod verification_code;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderRole {
+    Inbox,
+    Sent,
+    Drafts,
+    Archive,
+    Junk,
+    Trash,
+    Other,
+}
+
+impl FolderRole {
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Sent => "sent",
+            Self::Drafts => "drafts",
+            Self::Archive => "archive",
+            Self::Junk => "junk",
+            Self::Trash => "trash",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Scope for marking cached unread messages read in a single atomic operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum MarkReadScope {
+    #[serde(rename_all = "camelCase")]
+    Folder { folder_id: String },
+    #[serde(rename_all = "camelCase")]
+    Account { account_id: String },
+    #[serde(rename_all = "camelCase")]
+    Archived { account_id: Option<String> },
+    #[serde(rename_all = "camelCase")]
+    UnifiedRole { role: FolderRole },
+}
+
+/// Result of a scope-level mark-all-as-read operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkScopeReadOutcome {
+    #[ts(type = "number")]
+    pub changed_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Folder {
+    pub id: String,
+    pub account_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub role: FolderRole,
+    /// `remote` for server folders; `local` for the local container.
+    pub origin: FolderOrigin,
+    /// `false` for IMAP `\Noselect` containers that only group child folders.
+    pub selectable: bool,
+    /// Whether a successful STATUS has supplied these counts. Unknown is not zero.
+    pub counts_known: bool,
+    /// Server unread count; for an inbox minus the locally archived unread mail.
+    #[ts(type = "number")]
+    pub unread_count: u32,
+    #[ts(type = "number")]
+    pub total_count: u32,
+    /// Locally archived messages of this inbox (0 for other folders).
+    #[ts(type = "number")]
+    pub archived_count: u32,
+    /// Locally archived unread messages of this inbox (0 for other folders).
+    #[ts(type = "number")]
+    pub archived_unread_count: u32,
+    /// Actively snoozed messages of this inbox (`None` when 0 or non-inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub snoozed_count: Option<u32>,
+    /// Actively snoozed unread messages of this inbox (`None` when 0 or non-inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub snoozed_unread_count: Option<u32>,
+}
+
+/// What saving copies of messages into a local folder produced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFolderSave {
+    /// The new messages in the local folder, in input order.
+    pub copied_ids: Vec<String>,
+    /// The scheduled deletion of the originals, when the user asked for it.
+    pub deletion: Option<EmailDeletion>,
+}
+
+/// What an `.eml` / mbox import did. The batch can be undone as a whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalImportReport {
+    pub batch_id: String,
+    pub folder_id: String,
+    #[ts(type = "number")]
+    pub imported: u32,
+    #[ts(type = "number")]
+    pub duplicates: u32,
+    #[ts(type = "number")]
+    pub failed: u32,
+}
+
+/// What deleting a local folder left behind: its mail is recoverable from the
+/// container's Trash until the user empties it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFolderDeletion {
+    pub folder_id: String,
+    /// Present messages moved into Trash (their ids and bodies are unchanged).
+    #[ts(type = "number")]
+    pub moved_messages: u32,
+    pub trash_folder_id: String,
+}
+
+/// A deletion MailX has accepted but not yet carried out on the server. The
+/// messages are hidden already; until `undo_until` passes the user can take
+/// it back with the batch id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailDeletion {
+    pub batch_id: String,
+    /// RFC 3339, UTC.
+    pub undo_until: String,
+    /// `true` when the messages are expunged for good instead of going to
+    /// Trash (they were in Trash, or the account has none).
+    pub permanent: bool,
+    /// Ids skipped by a `partial` request, in input order; always empty
+    /// otherwise.
+    pub skipped_ids: Vec<String>,
+}
+
+/// A scheduled move to another folder of the same account: the emails show
+/// in the target folder at once and move on the server once `undo_until`
+/// passes. Take it back with the batch id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailMove {
+    pub batch_id: String,
+    /// RFC 3339, UTC.
+    pub undo_until: String,
+    /// Ids skipped by a `partial` request, in input order; always empty
+    /// otherwise.
+    pub skipped_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MailAddress {
+    pub name: Option<String>,
+    pub address: String,
+}
+
+/// Whether the message body is available locally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum BodyState {
+    Missing,
+    Fetching,
+    Ready,
+    Failed,
+}
+
+/// Whether the list excerpt has been fetched. A full body download always wins:
+/// `ready` can come from a partial fetch, `failed` means there was nothing to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum PreviewState {
+    Missing,
+    Ready,
+    Failed,
+}
+
+/// Controlled reasons only; server text and local paths are never persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum BodyFailureCode {
+    TooLarge,
+    Corrupt,
+    Stale,
+    Network,
+    Authentication,
+    ProviderPolicy,
+    Protocol,
+    Storage,
+}
+
+/// Retryability classification of a [`BodyFailureCode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BodyFailureKind {
+    /// Permanent failure (such as exceeding `MAX_MESSAGE_BYTES`); never auto-retry.
+    Permanent,
+    /// Folder generation changed and the stored message row is stale; never retry on this row.
+    Stale,
+    /// Transient failure; eligible for on-demand retry once conditions recover.
+    Transient,
+}
+
+impl BodyFailureCode {
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "tooLarge" => Some(Self::TooLarge),
+            "corrupt" => Some(Self::Corrupt),
+            "stale" => Some(Self::Stale),
+            "network" => Some(Self::Network),
+            "authentication" => Some(Self::Authentication),
+            "providerPolicy" => Some(Self::ProviderPolicy),
+            "protocol" => Some(Self::Protocol),
+            "storage" => Some(Self::Storage),
+            _ => None,
+        }
+    }
+
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::TooLarge => "tooLarge",
+            Self::Corrupt => "corrupt",
+            Self::Stale => "stale",
+            Self::Network => "network",
+            Self::Authentication => "authentication",
+            Self::ProviderPolicy => "providerPolicy",
+            Self::Protocol => "protocol",
+            Self::Storage => "storage",
+        }
+    }
+
+    pub const fn kind(self) -> BodyFailureKind {
+        match self {
+            Self::TooLarge | Self::Corrupt => BodyFailureKind::Permanent,
+            Self::Stale => BodyFailureKind::Stale,
+            Self::Network
+            | Self::Authentication
+            | Self::ProviderPolicy
+            | Self::Protocol
+            | Self::Storage => BodyFailureKind::Transient,
+        }
+    }
+
+    pub const fn is_retryable(self) -> bool {
+        matches!(self.kind(), BodyFailureKind::Transient)
+    }
+}
+
+/// Derived read-only offline availability of a message.
+///
+/// Never persisted as a database column: computed from `(body_state, body_failure, sync_link_state)`.
+/// Display truncation (`EmailBody.truncated`) never degrades `OfflineReady` because
+/// `BlobStore` always stores the complete raw RFC 5322 MIME payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum OfflineState {
+    OfflineReady,
+    HeadersOnly,
+    BodyUnavailable,
+}
+
+/// Origin of a folder (`folders.origin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderOrigin {
+    Remote,
+    Local,
+}
+
+impl FolderOrigin {
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+        }
+    }
+
+    pub(crate) fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "remote" => Some(Self::Remote),
+            "local" => Some(Self::Local),
+            _ => None,
+        }
+    }
+}
+
+/// Relationship between a local `messages` row and a remote server copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SyncLinkState {
+    Linked,
+    Detached,
+    LocalOnly,
+}
+
+impl SyncLinkState {
+    pub(crate) fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "linked" => Some(Self::Linked),
+            "detached" => Some(Self::Detached),
+            "local_only" => Some(Self::LocalOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Local retention ownership of a message body (`authoritative > pinned > cache`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BodyRetention {
+    Cache,
+    Pinned,
+    Authoritative,
+}
+
+impl BodyRetention {
+    pub(crate) fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "cache" => Some(Self::Cache),
+            "pinned" => Some(Self::Pinned),
+            "authoritative" => Some(Self::Authoritative),
+            _ => None,
+        }
+    }
+}
+
+impl OfflineState {
+    /// Computes `(offline_state, local_only_unready_anomaly)` according to §4.3.
+    pub(crate) const fn derive(
+        body_state: BodyState,
+        body_failure: Option<BodyFailureCode>,
+        sync_link_state: SyncLinkState,
+    ) -> (Self, bool) {
+        if matches!(body_state, BodyState::Ready) {
+            return (Self::OfflineReady, false);
+        }
+        if matches!(sync_link_state, SyncLinkState::LocalOnly) {
+            return (Self::BodyUnavailable, true);
+        }
+        if let Some(failure) = body_failure
+            && !failure.is_retryable()
+        {
+            return (Self::BodyUnavailable, false);
+        }
+        match sync_link_state {
+            SyncLinkState::Detached | SyncLinkState::LocalOnly => (Self::BodyUnavailable, false),
+            SyncLinkState::Linked => (Self::HeadersOnly, false),
+        }
+    }
+}
+
+/// Opaque folder UID generation.
+///
+/// IMAP servers assign a per-folder `UIDVALIDITY` (including `0` on some
+/// servers). Non-UID backends (EWS, POP3) and local folders use the fixed
+/// [`PROXY_GENERATION`] (`1`) paired with monotonically allocated local UIDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Generation(u32);
+
+/// Fixed proxy generation for non-UID protocols (EWS, POP3) and local folders.
+///
+/// `0` is intentionally avoided because real IMAP servers can report `UIDVALIDITY 0`.
+pub const PROXY_GENERATION: Generation = Generation(1);
+
+impl Generation {
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub const fn proxy() -> Self {
+        PROXY_GENERATION
+    }
+}
+
+impl From<u32> for Generation {
+    fn from(raw: u32) -> Self {
+        Self(raw)
+    }
+}
+
+impl From<Generation> for u32 {
+    fn from(generation: Generation) -> Self {
+        generation.0
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailSummary {
+    pub id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    pub subject: String,
+    pub from: MailAddress,
+    /// Leading recipients for Sent-style rows (at most three) and the total.
+    pub to: EmailRecipients,
+    /// Short plain-text excerpt for list rows, never HTML.
+    pub preview: String,
+    /// RFC 3339 timestamp.
+    pub received_at: String,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub has_attachment: bool,
+    pub body_state: BodyState,
+    pub preview_state: PreviewState,
+    /// Derived offline availability (`offlineReady | headersOnly | bodyUnavailable`).
+    pub offline_state: OfflineState,
+    /// Local read or star changes not yet confirmed by the server. A queued
+    /// folder move is not included, so the desktop still auto-marks a moved
+    /// message read when it is opened.
+    pub pending_changes: bool,
+    /// A copy of an accepted send kept only on this device (`local-sent:` ids).
+    pub local_only: bool,
+    /// Archived on this device only (inbox messages; the server still has it in INBOX).
+    pub archived: bool,
+    /// When actively snoozed, the RFC 3339 timestamp when the reminder is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snoozed_until: Option<String>,
+    /// When a snoozed message has woken back into the inbox, the RFC 3339 wake timestamp
+    /// used to place it at the top of Today without changing `received_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snooze_awakened_at: Option<String>,
+    /// True while a woken snoozed message still awaits the user's attention (local-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snooze_pending: Option<bool>,
+    /// A server folder move of this message is queued and not yet confirmed.
+    /// Internal only: never sent to the frontend; MCP folds it into its own
+    /// `pendingChanges`.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) pending_move: bool,
+    /// Plain-text excerpt around a full-text hit in the body or attachment
+    /// names; `None` when there is no text search or the hit is only in the
+    /// subject or people.
+    pub match_snippet: Option<Vec<SnippetSegment>>,
+    /// Set when this row stands for every message of an aggregated sender in
+    /// the list (see [`EmailListQuery::group_senders`]); the row itself is
+    /// that sender's newest message in scope.
+    pub sender_group: Option<SenderGroup>,
+}
+
+/// A sender whose messages are collapsed into one list row. Counts cover the
+/// messages that pass every filter of the query, across all accounts in scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SenderGroup {
+    /// Normalized (ASCII lowercase) sender address.
+    pub address: String,
+    #[ts(type = "number")]
+    pub total: u32,
+    #[ts(type = "number")]
+    pub unread: u32,
+}
+
+/// An aggregated sender, as listed in the contact settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactAggregation {
+    /// Normalized (ASCII lowercase) sender address.
+    pub address: String,
+    /// Display name of the newest visible message from this address.
+    pub name: Option<String>,
+    /// Visible messages from this address in every account, outside junk and trash.
+    #[ts(type = "number")]
+    pub message_count: u32,
+    pub latest_received_at: Option<String>,
+    pub created_at: String,
+}
+
+/// A recipient address offered while typing in the composer, built from mail
+/// already on this device (sending.md section 17.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactSuggestion {
+    /// The newest non-empty display name seen with the address, trimmed.
+    /// Untrusted text.
+    pub name: Option<String>,
+    /// ASCII-lowercased.
+    pub address: String,
+}
+
+/// One run of a search snippet; `hit` marks the matched text. Plain text only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetSegment {
+    pub text: String,
+    pub hit: bool,
+}
+
+/// First recipients of a message and how many there are in total.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailRecipients {
+    /// At most three addresses.
+    pub addresses: Vec<MailAddress>,
+    #[ts(type = "number")]
+    pub total: u32,
+}
+
+/// Prefix of the ids of local Sent copies (sending.md section 9.2).
+pub const LOCAL_SENT_PREFIX: &str = "local-sent:";
+
+/// The most messages one "select all" returns, matching the batch action limit.
+pub const MAX_SELECTION: u32 = 500;
+
+/// The most ids one list query may keep past its read filter.
+pub const MAX_KEEP_IDS: usize = 500;
+
+/// Which locally archived inbox messages a list contains. This is the local
+/// archive, not the server's `FolderRole::Archive` folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ArchiveScope {
+    /// Hide archived messages (inbox views).
+    Exclude,
+    /// Only archived messages (the archived views).
+    Only,
+    /// Both; archived rows carry `archived: true`.
+    Include,
+}
+
+/// Which locally snoozed inbox messages a list contains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum SnoozeScope {
+    /// Hide actively snoozed messages (inbox views); awakened messages appear at top.
+    Exclude,
+    /// Only actively snoozed messages, ordered ascending by due time.
+    Only,
+    /// Both; snoozed rows carry `snoozedUntil`.
+    Include,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EmailListQuery {
+    /// `None` searches every account.
+    pub account_ids: Option<Vec<String>>,
+    pub folder_id: Option<String>,
+    /// Matches folders with this role in every selected account, e.g. a unified inbox.
+    pub folder_role: Option<FolderRole>,
+    /// Folders with these roles are left out, e.g. junk and trash in the
+    /// Starred view. Only narrows the result; an explicit `folder_role` is
+    /// not affected by it. Empty (the default) excludes nothing.
+    pub exclude_folder_roles: Vec<FolderRole>,
+    /// `None` hides archived messages, except in a text search, which finds them.
+    pub archive: Option<ArchiveScope>,
+    /// `None` hides actively snoozed messages, except in a text search, which finds them.
+    #[serde(default)]
+    #[ts(optional)]
+    pub snooze: Option<SnoozeScope>,
+    pub text: Option<String>,
+    pub unread: Option<bool>,
+    /// Messages that pass the `unread` filter whatever their read state, so
+    /// mail opened from an Unread view stays listed after it is read. Every
+    /// other filter still applies. At most [`MAX_KEEP_IDS`].
+    pub keep_ids: Vec<String>,
+    /// Match the local desired star state, including pending server writes.
+    pub starred: Option<bool>,
+    pub has_attachment: Option<bool>,
+    /// Only messages from this sender address (case-insensitive). Local Sent
+    /// copies match on the account's own address.
+    pub from_address: Option<String>,
+    /// Collapse messages of aggregated senders into one row each. Ignored in
+    /// a text search and together with `from_address`.
+    pub group_senders: bool,
+    pub received_after: Option<String>,
+    pub received_before: Option<String>,
+    #[ts(type = "number | null")]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+/// How much of the queried range is cached locally, so empty or short results
+/// are not mistaken for the server having no mail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Coverage {
+    pub headers_complete: bool,
+    /// At least one matching selectable folder exceeded the per-round UID limit.
+    pub window_capped: bool,
+    pub bodies_complete: bool,
+    /// True when every matching selectable folder has synced all available history.
+    pub history_reached_end: bool,
+    /// Messages in scope whose body text is in the local search index.
+    #[ts(type = "number")]
+    pub indexed_bodies: u64,
+    pub synced_after: Option<String>,
+    pub synced_before: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailPage {
+    pub items: Vec<EmailSummary>,
+    pub next_cursor: Option<String>,
+    pub coverage: Coverage,
+}
+
+/// The locally known messages of one conversation, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationPage {
+    pub messages: Vec<EmailSummary>,
+    /// True when local headers might be incomplete (some older messages may be missing).
+    pub possibly_incomplete: bool,
+}
+
+/// One message of a "select all": just enough to decide which batch actions
+/// apply and whether deleting needs confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedEmail {
+    pub id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub archived: bool,
+    pub local_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snoozed: Option<bool>,
+}
+
+/// The first messages of a list query, in list order; `truncated` says more
+/// matched than were returned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailSelection {
+    pub items: Vec<SelectedEmail>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentSummary {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    pub is_inline: bool,
+}
+
+/// Safe reading metadata. HTML is served only by the isolated body protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailBody {
+    pub text: Option<String>,
+    pub has_html: bool,
+    pub truncated: bool,
+    pub remote_images_blocked: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailDetail {
+    pub summary: EmailSummary,
+    pub to: Vec<MailAddress>,
+    pub cc: Vec<MailAddress>,
+    /// The alias that received the message, when one matched its headers.
+    pub received_as: Option<String>,
+    pub reply_to: Vec<MailAddress>,
+    /// `None` until `summary.body_state` is `ready`.
+    pub body: Option<EmailBody>,
+    pub body_failure: Option<BodyFailureCode>,
+    pub attachments: Vec<AttachmentSummary>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_generation_matches_ews_and_avoids_zero() {
+        assert_eq!(PROXY_GENERATION, Generation::new(1));
+        assert_eq!(PROXY_GENERATION.get(), 1);
+        assert_eq!(Generation::proxy(), PROXY_GENERATION);
+        assert_eq!(PROXY_GENERATION.get(), crate::storage::ews::UID_VALIDITY);
+        assert_ne!(PROXY_GENERATION, Generation::new(0));
+        assert_eq!(u32::from(Generation::from(42)), 42);
+    }
+
+    #[test]
+    fn body_failure_classification_covers_all_existing_variants() {
+        assert_eq!(BodyFailureCode::TooLarge.kind(), BodyFailureKind::Permanent);
+        assert!(!BodyFailureCode::TooLarge.is_retryable());
+        assert_eq!(BodyFailureCode::Corrupt.kind(), BodyFailureKind::Permanent);
+        assert!(!BodyFailureCode::Corrupt.is_retryable());
+
+        assert_eq!(BodyFailureCode::Stale.kind(), BodyFailureKind::Stale);
+        assert!(!BodyFailureCode::Stale.is_retryable());
+
+        for transient in [
+            BodyFailureCode::Network,
+            BodyFailureCode::Authentication,
+            BodyFailureCode::ProviderPolicy,
+            BodyFailureCode::Protocol,
+            BodyFailureCode::Storage,
+        ] {
+            assert_eq!(transient.kind(), BodyFailureKind::Transient);
+            assert!(transient.is_retryable());
+        }
+    }
+}

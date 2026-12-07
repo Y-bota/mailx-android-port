@@ -1,0 +1,213 @@
+import { useTranslation } from 'react-i18next'
+import { t } from '@/i18n'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
+import { AiMagicIcon, ArrowRight01Icon, ComputerIcon, HardDriveIcon, InboxIcon, KeyboardIcon, LanguagesIcon, McpServerIcon, Notification03Icon, PaintBoardIcon, PencilEdit02Icon, Shield01Icon, SunriseIcon, UserMultiple02Icon } from '@hugeicons/core-free-icons'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import {
+  Sidebar,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+} from '@/components/ui/sidebar'
+import type { MailxClient } from '@/lib/mailx-client'
+import { androidHost } from '@/lib/host'
+import { SecurityPane } from './security-pane'
+import { AiPane } from './ai-pane'
+import { TranslationPane } from './translation-pane'
+import { AppearancePane } from './appearance-pane'
+import { NotificationsPane } from './notifications-pane'
+import { NowPane } from './now-pane'
+import { ComposePane } from './compose-pane'
+import { ContactsPane } from './contacts-pane'
+import { GeneralPane } from './general-pane'
+import { MailEnhancementsPane } from './mail-enhancements-pane'
+import { LocalFoldersPane } from './local-folders-pane'
+import { McpPane } from './mcp-pane'
+import { AboutPane } from './about-pane'
+import { ShortcutsPane } from './shortcuts-pane'
+import { cn } from '@/lib/utils'
+
+/** `about` has no entry in the navigation; it opens from the MailX name and version at its foot. */
+export type SettingsSection = 'general' | 'appearance' | 'now' | 'shortcuts' | 'notifications' | 'compose' | 'contacts' | 'mailEnhancements' | 'localFolders' | 'security' | 'translation' | 'ai' | 'mcp' | 'about'
+/** Where the dialog opens. */
+export type SettingsTarget = { section: SettingsSection }
+
+
+
+type SettingsDialogProps = {
+  client: MailxClient
+  target: SettingsTarget | null
+  onClose: () => void
+  onReplayOnboarding?: () => void
+}
+
+/** Application preferences. Email accounts have their own dialog. */
+export function SettingsDialog({ client, target, onClose, onReplayOnboarding }: SettingsDialogProps) {
+  useTranslation()
+  type NavItem = { id: SettingsSection; name: string; icon: IconSvgElement }
+  const GROUPS: { id: string; heading: string; items: NavItem[] }[] = [
+    {
+      id: 'app',
+      heading: t('settings:groupApp'),
+      items: [
+        { id: 'general', name: t('settings:general'), icon: ComputerIcon },
+        { id: 'appearance', name: t('settings:appearance'), icon: PaintBoardIcon },
+        { id: 'now', name: t('settings:now'), icon: SunriseIcon },
+        { id: 'shortcuts', name: t('settings:shortcuts'), icon: KeyboardIcon },
+        { id: 'notifications', name: t('settings:notifications'), icon: Notification03Icon },
+      ],
+    },
+    {
+      id: 'mail',
+      heading: t('settings:groupMail'),
+      items: [
+        { id: 'compose', name: t('settings:compose'), icon: PencilEdit02Icon },
+        { id: 'contacts', name: t('settings:contacts'), icon: UserMultiple02Icon },
+        { id: 'mailEnhancements', name: t('settings:mailEnhancements'), icon: InboxIcon },
+        { id: 'localFolders', name: t('settings:localFolders'), icon: HardDriveIcon },
+        { id: 'security', name: t('settings:security'), icon: Shield01Icon },
+        { id: 'translation', name: t('settings:translation'), icon: LanguagesIcon },
+      ],
+    },
+    { id: 'integrations', heading: t('settings:groupIntegrations'), items: [
+      { id: 'ai', name: t('settings:ai'), icon: AiMagicIcon },
+      { id: 'mcp', name: t('settings:mcp'), icon: McpServerIcon },
+    ] },
+  ]
+  const [section, setSection] = useState<SettingsSection>('general')
+
+  // Reset the view whenever the dialog is opened with a new target.
+  const [openedFor, setOpenedFor] = useState<SettingsTarget | null>(null)
+  if (target !== openedFor) {
+    setOpenedFor(target)
+    if (target) setSection(target.section)
+  }
+
+  const sectionName = section === 'about' ? t('settings:about') : GROUPS.flatMap((group) => group.items).find((item) => item.id === section)?.name
+  const navRef = useRef<HTMLElement>(null)
+  const [fade, setFade] = useState({ top: false, bottom: false })
+  const updateFade = () => {
+    const el = navRef.current
+    if (!el) return
+    const top = el.scrollTop > 1
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 1
+    setFade((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }))
+  }
+  useEffect(() => {
+    if (!target) return
+    const el = navRef.current
+    if (!el) return
+    updateFade()
+    const observer = new ResizeObserver(updateFade)
+    observer.observe(el)
+    for (const child of el.children) observer.observe(child)
+    return () => observer.disconnect()
+  }, [target])
+
+  return (
+    <Dialog open={target !== null} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="flex h-[min(680px,calc(100dvh-4rem))] flex-col gap-0 overflow-hidden rounded-2xl p-0 md:max-w-[780px] lg:max-w-[900px]">
+        <DialogDescription className="sr-only">{t('settings:dialogDescription')}</DialogDescription>
+        {/* Narrow windows turn the side navigation into a top strip instead of hiding it. */}
+        <SidebarProvider
+          style={{ '--sidebar-width': '13.5rem' } as CSSProperties}
+          className="settings-sidebar grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)_auto] md:grid-cols-[var(--sidebar-width)_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)_auto]"
+        >
+          <Sidebar collapsible="none"
+            className="h-auto w-full shrink-0 flex-row items-center border-b pr-12 md:col-start-1 md:row-start-1 md:h-full md:w-(--sidebar-width) md:flex-col md:items-stretch md:border-b-0 md:pr-0">
+            <SidebarHeader className="shrink-0 px-4 py-3 md:px-4 md:pt-5 md:pb-2">
+              <DialogTitle className="text-base font-semibold">{t('settings:title')}</DialogTitle>
+            </SidebarHeader>
+            <nav
+              ref={navRef}
+              role="navigation"
+              aria-label={t('settings:title')}
+              onScroll={updateFade}
+              style={navFadeMask(fade)}
+              className="base-ui-disable-scrollbar flex min-h-0 min-w-0 flex-1 flex-row overflow-x-auto overflow-y-hidden md:flex-col md:overflow-x-hidden md:overflow-y-auto"
+            >
+              <div className="flex w-max md:w-full md:flex-col md:pb-2">
+                {GROUPS.map((group) => (
+                  <SidebarGroup key={group.id} className="w-auto shrink-0 py-2 md:w-full md:px-2.5 md:pt-2.5 md:pb-1" data-testid={`settings-nav-group-${group.id}`}>
+                    {/* The strip in narrow windows has no room for headings. */}
+                    <SidebarGroupLabel className="hidden md:flex">{group.heading}</SidebarGroupLabel>
+                    <NavMenu items={androidHost ? group.items.filter((item) => item.id !== 'shortcuts') : group.items} section={section} onSelect={setSection} />
+                  </SidebarGroup>
+                ))}
+              </div>
+            </nav>
+          </Sidebar>
+          <main className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-(--settings-canvas) md:col-start-2 md:row-span-2 md:row-start-1">
+            <header className="flex shrink-0 items-center gap-2 px-6 pt-5 pb-3 md:pt-6 md:pb-4 md:pr-12">
+              <h2 className="text-lg font-semibold tracking-tight">{sectionName}</h2>
+            </header>
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+              {section === 'general' && <GeneralPane client={client} />}
+              {section === 'appearance' && <AppearancePane client={client} />}
+              {section === 'now' && <NowPane client={client} />}
+              {section === 'shortcuts' && <ShortcutsPane client={client} />}
+              {section === 'notifications' && <NotificationsPane client={client} />}
+              {section === 'compose' && <ComposePane client={client} />}
+              {section === 'contacts' && <ContactsPane client={client} />}
+              {section === 'mailEnhancements' && <MailEnhancementsPane client={client} />}
+              {section === 'localFolders' && <LocalFoldersPane client={client} />}
+              {section === 'security' && <SecurityPane client={client} />}
+              {section === 'translation' && <TranslationPane client={client} onNavigate={setSection} />}
+              {section === 'ai' && <AiPane client={client} assistantChat />}
+              {section === 'mcp' && <McpPane client={client} />}
+              {section === 'about' && <AboutPane client={client} onReplayOnboarding={onReplayOnboarding} />}
+            </div>
+          </main>
+          <footer className="min-w-0 bg-sidebar px-2.5 pt-2 pb-3 md:col-start-1 md:row-start-2">
+            <button
+              type="button"
+              aria-label={t('settings:about')}
+              aria-current={section === 'about' ? 'page' : undefined}
+              onClick={() => setSection('about')}
+              className={cn(
+                'group/about flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                section === 'about' && 'bg-primary text-primary-foreground hover:bg-primary/90',
+              )}
+            >
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className={cn('text-sm font-medium', section === 'about' ? 'text-primary-foreground' : 'text-sidebar-foreground/80')}>MailX</span>
+                <span className={cn('text-xs break-all tabular-nums', section === 'about' ? 'text-primary-foreground/80' : 'text-muted-foreground')}>{__APP_VERSION__}</span>
+              </span>
+              <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={2} aria-hidden className={cn('size-4 shrink-0', section === 'about' ? 'text-primary-foreground/80' : 'text-muted-foreground')} />
+            </button>
+          </footer>
+        </SidebarProvider>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function navFadeMask({ top, bottom }: { top: boolean; bottom: boolean }): CSSProperties | undefined {
+  if (!top && !bottom) return undefined
+  const stops = `${top ? 'transparent, black 20px' : 'black, black'}, ${bottom ? 'black calc(100% - 20px), transparent' : 'black, black'}`
+  const gradient = `linear-gradient(to bottom, ${stops})`
+  return { maskImage: gradient, WebkitMaskImage: gradient }
+}
+
+function NavMenu({ items, section, onSelect }: { items: { id: SettingsSection; name: string; icon: IconSvgElement }[]; section: SettingsSection; onSelect: (section: SettingsSection) => void }) {
+  return (
+    <SidebarGroupContent>
+      <SidebarMenu className="flex-row gap-0.5 md:flex-col">
+        {items.map((item) => (
+          <SidebarMenuItem key={item.id} className="shrink-0">
+            <SidebarMenuButton isActive={item.id === section} onClick={() => onSelect(item.id)} className="h-8.5 gap-2.5 rounded-lg px-2.5 text-[13px]">
+              <HugeiconsIcon icon={item.icon} />
+              <span>{item.name}</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        ))}
+      </SidebarMenu>
+    </SidebarGroupContent>
+  )
+}

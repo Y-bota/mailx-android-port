@@ -1,0 +1,347 @@
+# 应用数据库版本化迁移与启动
+
+状态：**Implemented（迁移与启动准入）**。应用启动时自动完成本地数据库准备，成功后才开放业务界面和账号操作；覆盖 v1 兼容、有序迁移、启动准入和失败重试。完整生产清单以 [migrations.rs](../../core/src/storage/migrations.rs) 及其引用的编号 SQL 为准，本页说明迁移与恢复机制，不重复维护最新 schema 版本号。备份恢复工具与完整升级保障仍是后续工作。
+
+## 1. 目标与范围
+
+数据库是 MailX 自己的应用数据库。生产路径是以产品名命名的 `MailX` 数据目录（见 `desktop/src/storage_location.rs`），核心接受宿主注入的 user-data-dir；数据库名和系统凭据 service（`MailX`）都不依赖应用 identifier。
+
+本轮实现：
+
+- 不可变的编号 SQL、显式有序迁移清单、历史校验及逐步事务执行。
+- 已有 v1 数据库兼容，新数据库自动初始化，重复启动不重复执行迁移。
+- 桌面启动主动准备核心；前端和后端都以核心就绪为业务准入条件。
+- 简洁的 shadcn 启动中、失败和重试界面，以及必要的核心行为验证。
+
+本轮暂缓：迁移前备份、备份恢复入口、完整历史升级和故障注入矩阵、损坏数据库修复、自动降级、迁移取消及进度百分比。邮件连接、同步、发送和 OAuth 授权不属于本方案的实现范围。
+
+目录锁、checksum、拒绝更高版本数据库和事务原子性继续作为核心语义保留。逐步事务不等于整次升级回滚，也不替代未来的备份方案。
+
+## 2. 参考与取舍
+
+以下结论来自固定提交的公开源码审阅，不是这些项目的运行验证：
+
+| 参考 | 已观察的设计 | MailX 的取舍 |
+| --- | --- | --- |
+| [DBX 启动界面](https://github.com/t8y2/dbx/blob/a7d6b80e2cdbec2a3a8b8c62b9f31498eaefeee4/apps/desktop/src/StartupGate.vue#L14-L28)、[业务 IPC 拦截](https://github.com/t8y2/dbx/blob/a7d6b80e2cdbec2a3a8b8c62b9f31498eaefeee4/src-tauri/src/migration_gate.rs#L52-L64) | 安全迁移完成前不加载业务 App，后端另行拒绝业务命令 | 采用界面与后端共同控制准入；其凭证迁移向导、备份流程不引入本轮 |
+| [DBX 表结构初始化](https://github.com/t8y2/dbx/blob/a7d6b80e2cdbec2a3a8b8c62b9f31498eaefeee4/crates/dbx-core/src/persistence/storage.rs#L2489-L2517) | 建表后检查字段，按需补列 | MailX 使用明确的版本序列，避免把字段存在性检查作为通用迁移历史 |
+| [Yaak 迁移器](https://github.com/mountain-loop/yaak/blob/277bbe1baa9bba6f4dfe166a1ff9b1ba2c1f5331/crates/yaak-models/src/migrate.rs#L9-L65)、[数据库插件初始化](https://github.com/mountain-loop/yaak/blob/277bbe1baa9bba6f4dfe166a1ff9b1ba2c1f5331/crates-tauri/yaak-app-client/src/models_ext.rs#L132-L161) | rusqlite、编译嵌入的编号 SQL、逐步事务；初始化成功后发布服务 | 沿用 rusqlite 和核心自持存储；保留 MailX 的 checksum 与更高版本拒绝策略，不采用 Yaak 放宽历史校验的做法 |
+| [Tauri 官方 SQL 插件](https://github.com/tauri-apps/plugins-workspace/blob/738c323cfc41fc1bb248991de9620383de788d4d/plugins/sql/src/lib.rs#L168-L240) | `preload` 在插件初始化时等待迁移，失败返回启动错误 | 采用启动时准备服务的原则；本轮不引入 SQL 插件，不向前端开放 SQL，也不改用其默认的 app-config 目录 |
+
+宿主负责启动顺序与界面准入，core 负责数据库生命周期。迁移模块不依赖 Tauri，未来其他宿主可以复用同一入口。
+
+## 3. 模块职责与文件组织
+
+当前布局如下：
+
+```text
+core/src/storage/
+  mod.rs                               # 目录锁、连接配置与存储操作
+  migrations.rs                        # 有序清单、历史检查、事务执行
+  migrations/
+    0001_account_configuration.sql     # 旧 schema.sql 原样迁入
+    0002_folders.sql                   # 文件夹缓存
+    ...                               # 按功能追加，历史 SQL 不改写
+desktop/src/
+  state.rs                             # 启动状态、服务所有权、单次初始化/重试
+  commands.rs                          # 状态接口、业务准入及既有来源检查
+frontend/src/features/startup/
+  ...                                  # 启动状态展示，Ready 后挂载业务页面
+```
+
+迁移描述由 Rust 静态清单提供：`version`、`description`、`sql`，并声明该版本完成后必须存在的业务表。SQL 使用 `include_str!` 嵌入二进制，校验值按当前原始 UTF-8 字节计算 SHA-256。清单从版本 1 开始连续递增，禁止重复、乱序或缺号；运行时验证清单，不通过悄悄排序掩盖错误。
+
+新增迁移必须同时新增 SQL 和清单条目。运行时不扫描磁盘 SQL 目录，不下载迁移，不接受前端提供的 SQL、文件路径或目标版本。显式修改 Rust 清单使新增文件进入编译依赖。
+
+### 既有迁移的兼容机制
+
+以下记录解释已引入迁移的兼容行为，不是完整或最新的迁移清单。新增迁移继续以代码登记的顺序为准。
+
+`0010_image_proxy_dns.sql` 为 `network_routes` 增加默认 0 的 `image_proxy_dns`，约束非 custom 路由不得启用；既有账号升级后保持受限策略。
+
+`0011_account_removal.sql` 新建删除收据、已移除创建请求与待清理凭证引用三表，不修改已有账号或凭证。
+
+`0012_account_provider_icon.sql` 为 `accounts` 增加 `use_provider_icon INTEGER NOT NULL DEFAULT 1 CHECK (use_provider_icon IN (0, 1))`，已有账号升级后默认启用服务商图标；此资料偏好不推进连接 `revision`，连接提交与 journal 恢复保留用户已保存的选择。
+
+`0013_draft_attachments.sql` 新建草稿附件表，草稿删除时级联删除。
+
+`0014_outbox_snapshot_blob.sql` 重建 `outbox`（SQLite 不能就地放宽 NOT NULL），新增快照哈希、字节数与释放时间三列，`mime` 改为可空；只搬结构，旧行的字节由 `Storage::open` 中的非 SQL 外迁步骤写成 blob 后再清空，见第 4.4 节。
+
+`0015_account_smtp_size_limit.sql` 为 `accounts` 增加可空的 `smtp_size_limit`（字节，CHECK 大于 0），保存服务器在 `EHLO` 声明的 `SIZE`，只用于写信窗口的上限提示。
+
+`0016_preview_state.sql` 为 `messages` 增加 `preview_state`（`missing` / `ready` / `failed`，默认 `missing`），已缓存正文的行升级为 `ready`。
+
+`0017_inline_image_content_id.sql` 为 `draft_attachments` 建 `(draft_id, content_id) WHERE inline = 1` 部分唯一索引；`inline = 1` 与 `content_id` 非空成对由核心写入路径保证（SQLite 不能给已有表补 `CHECK`，不为此重建表）。
+
+`0018_outbox_sent_copy_list.sql` 为 `outbox` 增加可空的 `preview` 与 `attachment_count`，入队时写入；已有的 `accepted` 行由启动时的非 SQL 外迁从未释放的快照补齐（与第 4.4 节同一模式，可重复执行）。
+
+`0019_search_index.sql` 新建 FTS5 trigram 表 `search_fts`、映射表 `search_docs` 与状态表 `search_index_state`，并在 `messages`、`outbox` 上建删除触发器；已有数据不在迁移中写入，由启动后的后台任务分批补建（存储与搜索 5.1）。
+
+`0020_message_deletions.sql` 新建删除队列，保存撤销窗口、服务器目标与重试状态。
+
+`0021_message_archives.sql` 新建仅本机的归档表，按账号来源和 Message-ID（缺失时用本地 ID）保存状态。
+
+`0022_draft_origin.sql` 为草稿增加 `user` / `mcp` / `ai` 来源，已有草稿默认 `user`；`ai` 是预留来源，不表示内置 AI 已接入。
+
+`0023_attachment_origin.sql` 重建附件表，保留原顺序和引用并允许 `mcp` / `ai` 来源，同时重建 blob 和内嵌 Content-ID 索引。
+
+`0024_sent_copy_identity.sql` 为 `messages` 增加可空的 `original_message_id` 和默认空串的 `sent_identity_policy`，分别保存服务商兼容层校验的原始标识和已处理策略版本；原生 `message_id_header` 保留。迁移本身不联网，不根据主题或时间回填身份。启动补做已有缓存的标准 `Message-ID` 对账；需要扩展头部的旧已发送缓存由启动后的同步按持久化策略标记分批补抓，每个已发送文件夹每轮最多 200 个，失败或重启可继续。规则与保护条件见[邮箱服务商兼容层](provider-compatibility.md#33-存储与恢复)。
+
+`0025_oauth_bindings.sql` 为 `auth_profiles` 增加可空的 `oauth_binding_json`，新建 `oauth_client_registrations` 保存服务商的客户端登记；同时为 `outbox` 增加 `retry_started_at`（已尝试过投递的行以 `first_queued_at` 回填）与 `authorization_blocked_at`，用于手动重试重新计时和等待邮箱授权时不消耗投递次数。
+
+`0026_contact_aggregations.sql` 新建全局的 `contact_aggregations`，按小写邮箱地址保存联系人聚合规则，并为 `messages` 建立按小写发件人地址与时间排序的索引。
+
+`0027_conversation_threading.sql` 为 `messages` 增加可空的 `in_reply_to`、`references_header` 与 `conversation_id`，并建立按账号和会话的部分索引。迁移本身不联网；同步策略版本随之升为 `default:v2` / `qq:v2`，已缓存邮件的这两个邮件头由启动后的同步按文件夹分批补抓（每个文件夹每轮最多 200 封），失败或重启可继续。
+
+`0028_conversation_rethread.sql` 为 `messages` 增加默认 0 的 `threading_version`，清空按旧规则计算的 `conversation_id`，并为待重建的行建部分索引。会话是可再生的派生数据：启动后由后台任务按当前规则分批重建（每批 200 封），期间无法识别的邮件按单封显示。规则见[邮件同步](mail-sync.md)。
+
+`0029_message_translations.sql` 新建 `message_translations`，按（邮件、目标语言、是否含引用）保存译文：正文原始哈希、净化版本与分段版本、所用服务、源语言、译后主题、每段译文（JSON 数组）与是否部分翻译；邮件删除时级联删除。行只在这三项版本与当前邮件一致时被使用，因此正文或算法变化后无需清理任务即自然失效。译文属于邮件派生的敏感数据，设计见[邮件翻译](translation.md)。
+
+`0030_starred_unread_index.sql` 为「此刻」概况的星标未读统计建立部分索引。
+
+`0031_cursor_history_complete.sql` 为 `folder_sync_cursors` 增加 `history_complete`，并按已完成且未被截断的游标回填。
+
+`0032_assistant_conversations.sql` 新建 `assistant_conversations`、`assistant_conversation_accounts` 与 `assistant_messages`，保存与内置助手的聊天记录（见[存储与搜索](storage-search.md#助手对话记录)）。账号 id 不做外键：移除账号的事务显式删除涉及它的对话。
+
+`0033_sender_name_index.sql` 为 `messages` 建立 `(from_address, from_name)` 覆盖索引，收件人补全据此读取去重后的发件地址与显示名，不扫描邮件行；不新增表，不改已有数据。
+
+历史 SQL 字节不变，旧配置快照缺少代理字段时默认关闭，旧账号快照或 journal 缺少 `useProviderIcon` 时默认开启。邮件联网在启动准入后进行。备份恢复与完整升级保障仍是后续工作。
+
+### EWS 配置与标识映射
+
+`0034_exchange_ews.sql` 为账号增加默认 `imapSmtp` 的 `mail_backend`，新增真实 EWS 连接表、按来源和文件夹隔离的 ItemId 映射以及本地 UID 分配状态。旧账号端点、认证引用和来源 ID 不变化，不重建 `mail_connections` 或历史 SQL。EWS 不产生假的 IMAP/SMTP 行，删除账号或文件夹时一起清理其映射；恢复日志继续接受旧账号 JSON。
+
+### 邮件摘要缓存
+
+`0035_message_summaries.sql` 新建 `message_summaries`，保存内置助手对邮件的摘要：主键为 `(message_id, style, language)`，`message_id` 外键引用 `messages(id)` 并随邮件级联删除；`language` 是翻译目标语言代码或 `original`。每行记录 `source_sha256`（主题、发件人、接收时间与正文文字的哈希）与 `prompt_version`，两者任一与当前不一致就视为过期，不需要清理迁移。不改已有表与数据。设置页可清除全部摘要（见 [AI Runtime](../ai-runtime/README.md#4-运行生命周期)）。
+
+### 未读发件人索引
+
+`0036_unread_sender_index.sql` 为 `messages` 建立部分索引 `messages_unread_by_sender`（`folder_id, lower(from_address)`，仅 `is_read = 0` 的行），「此刻」概况按发件地址汇总收件箱未读时只读未读行，不扫描整个收件箱；不新增表，不改已有数据。
+
+### 历史同步范围与后台回填状态
+
+`0037_history_sync.sql` 为 `accounts` 增加可空的 `sync_window`（单账号同步范围覆盖，空值表示跟随全局设置），并为 `folder_sync_cursors` 增加历史回填的目标日期、已覆盖起点、游标边界、已拉取/总计封数、任务状态（`idle` / `running` / `paused` / `completed` / `failed`）与受控失败码。已有账号与游标保持为空和 `idle`，不重抓或隐藏既有缓存。
+
+### 日程与待办提取缓存及操作状态
+
+`0038_action_items.sql` 新建 `message_action_extractions` 与 `message_action_states`，均外键引用 `messages(id)` 并随邮件级联删除，不改已有表与数据。前者按 `message_id` 缓存内置 AI 提取的日程与待办 JSON 及 `source_sha256`、`prompt_version`（随清除摘要缓存一并清理）；后者按 `(message_id, item_key)` 记录本机 `added` / `dismissed` 操作状态（设计见[日程与待办识别](action-items.md)）。
+
+### 删除队列接受 UIDVALIDITY 代际 0
+
+`0039_zero_uid_validity.sql` 重建 `message_deletions`，把 `uid_validity` 的约束从 `> 0` 放宽为 `>= 0`，使返回 UIDVALIDITY `0` 的目录中的邮件也能排队删除。其余列、约束、默认值与两个索引不变，已有待删除记录原样保留。
+
+### 全局发信签名、内嵌图片与账号默认绑定
+
+`0040_signatures.sql` 新建 `signatures`、`signature_images` 与 `account_signatures` 三张表，不改已有表与数据。`signature_images` 外键引用 `signatures(id)` 级联删除，其 `blob_hash` 纳入启动时的 blob GC 集合；`account_signatures` 以 `account_id` 为主键，同时外键引用 `accounts(id)` 与 `signatures(id)` 级联删除，删除账号或删除签名时自动清理默认绑定。
+
+`0041_signature_default_mode.sql` 为 `signatures` 增加 `is_default`（配合部分唯一索引保证至多一个全局默认签名），并重建 `account_signatures` 增加 `mode`（`none` / `specific`；未记录行即表示跟随全局默认签名），已有行保留为 `specific`。
+
+### 移动到其他文件夹的队列
+
+`0042_message_moves.sql` 新建 `message_moves`，记录用户请求、尚未在服务器上完成的移动（源位置、目标文件夹、首次执行前读取的目标 UIDVALIDITY / UIDNEXT、撤销期限与重试次数），不改已有表与数据。外键引用 `messages(id)`、`accounts(id)` 与源、目标 `folders(id)`，均级联删除。行为见[移动邮件到文件夹](mail-move.md)。
+
+### 不加密连接与信任证书
+
+`0043_connection_security.sql` 重建 `mail_connections`：`tls` 的取值增加 `none`，新增可空的 `trusted_certificate`（64 位小写十六进制，`tls = 'none'` 时必须为空）。SQLite 不能原地修改 CHECK 约束，因此先建新表、原样复制全部行再替换；已有连接的值不变，新列为空。没有其他表引用 `mail_connections`。旧版本读不了使用 `none` 或信任证书的账号；只用 TLS 且未信任证书的账号不受影响。行为见[网络与安全](network-security.md)。
+
+### 自建 Exchange 信任证书
+
+`0044_ews_trusted_certificate.sql` 为 `ews_connections` 新增可空的 `trusted_certificate`（64 位小写十六进制，仅 `https` 地址可填）。已有行为空。`http` 地址不需要迁移，`url` 列本身没有协议约束。旧版本读不了使用信任证书或 `http` 地址的 Exchange 账号。
+
+### 发信模板
+
+`0045_templates.sql` 新建四张表，不改已有数据：`templates`（名称、仅新邮件使用的主题、正文 HTML 与纯文本、排序）；`template_files`（模板的文件，`inline = 1` 时为带 `content_id` 的内嵌图片，`inline = 0` 留给以后的模板附件，CHECK 保证两者成对；`blob_hash` 纳入启动时的 blob GC 集合）；`template_defaults`（`new` / `reply` / `forward` 各至多一个全局默认，回复全部没有自己的行，跟随回复）；`account_templates`（主键 `(account_id, kind)`，`mode` 为 `none` / `specific`，未记录即跟随默认）。外键引用 `templates(id)` 与 `accounts(id)` 级联删除。
+
+同一迁移给 `drafts` 增加可空的 `template_id`（引用 `templates(id)`，删除模板时置空）与 `untouched_fingerprint`。后者是应用生成草稿内容（创建或套用模板）时，主题、签名块以外的正文文字与 `cid:` 图片数的 64 位 FNV-1a 指纹，忽略空白；草稿仍与它一致时视为用户还没写任何内容。已有草稿两列为空，行为不变。旧版本忽略新列，可以正常读取草稿。
+
+### 发件地址（别名）
+
+`0046_sender_identities.sql` 新建 `sender_identities`（账号的别名：地址、可空的发件人名称与回复地址、`hidden`、`is_default`；`(account_id, lower(address))` 唯一，每个账号至多一行 `is_default = 1`，随账号级联删除）与 `identity_signatures`（别名的签名覆盖，结构同 `account_signatures`，未记录即跟随账号，签名删除时级联删除）。主地址不存行，仍是 `accounts.email_address`。同一迁移给 `drafts` 增加可空的 `sender_address`，`NULL` 表示主地址；已有草稿为空，行为不变。旧版本忽略新表与新列，用别名的草稿在旧版本中会按主地址发出。
+
+### 模板带来的草稿附件
+
+`0047_template_files.sql` 给 `draft_attachments` 增加 `from_template`（`0` / `1`，默认 `0`），标记模板套用时复制进草稿的普通附件，切换模板时只替换这些附件。表是 STRICT 表，用 `ADD COLUMN` 加带 CHECK 的列即可，不需要重建；已有附件都是 `0`。模板自己的普通附件存在 `0045` 建的 `template_files` 里（`inline = 0`）。旧版本忽略这一列，能正常读取。
+
+### 发件地址第二期（通配、自动密送与建议）
+
+`0052_identity_templates.sql` 新建 `identity_templates`（`identity_id`、`kind`、`mode`、`template_id`），每个别名的每种草稿类型最多一行，只存覆盖；没有行表示跟随账号，模板删除时级联删除该行。旧版本忽略这张表，能正常读取。
+
+`0048_identity_bcc_and_suggestions.sql` 给 `accounts` 增加可空的 `reply_to TEXT`，并给 `accounts` 和 `sender_identities` 分别增加 `bcc TEXT NOT NULL DEFAULT '[]'`。已有主地址的回复地址为 `NULL`，主地址与别名的自动密送均为空列表。`sender_identities` 新增带 0/1 约束的 `is_wildcard INTEGER NOT NULL DEFAULT 0`。已有行的地址和默认设置照旧，含 `*` 的地址继续按字面匹配。保存通配别名时才将 `*@domain` 与标记 1 一并写入，地址唯一索引沿用 v46。发件箱的信封 JSON 可记录冻结时的发件人名称 `fromName`，并新增 `fromWildcard`，旧信封缺少此字段时按 `false` 读取。信封追加自动密送时，`explicitRecipientCount` 记录草稿收件人在数组中占的长度，显示收件人数、预览和统计时只读取这一段；旧信封的收件人均来自草稿。新表 `identity_suggestion_dismissals` 以 `(account_id, address)` 为主键，地址按小写写入，`created_at` 记录忽略时间，删除账号时级联清除。
+
+### 别名单独的 SMTP 服务器
+
+`0049_identity_smtp.sql` 新建 `identity_smtp`。每个别名至多一行，保存 `identity_id`、`account_id`、`host`、`port`、`tls`、`username`、可空的 `trusted_certificate` 和唯一的 `auth_profile_id`。组合外键保证别名和密码认证配置都属于同一账号。密码只在 SecretStore 中，`auth_profiles` 保存其引用与受信端点。已有别名没有对应行，继续使用账号服务器。
+
+原有 `credential_journal` 可记录账号配置快照或单个别名服务器的写入意图。更新账号连接只替换账号收发使用的认证配置。迁移保留 `secret_gc` 中的待清理项，并解除对账号移除收据的外键依赖，使仍存在的账号也可在移除别名服务器时登记待清理的密码。
+
+### 已发送副本的目标与写入进度
+
+`0050_sent_copy_targets.sql` 在 `accounts` 和 `sender_identities` 增加可空的 `sent_folder`。发件箱用 `copy_folder_id` 和 `copy_source_id` 记录入队时的目标和邮箱来源。目标没有删除时置空的外键，以免丢失用户原先的选择。`copy_status`、`copy_error`、`copy_attempts` 和 `copy_next_attempt_at` 保存独立于 SMTP 的写入状态与重试进度。`copy_uid_validity`、`copy_uid` 保存远端匹配凭据。部分索引覆盖已接受且待写入的行。旧地址沿用默认值，旧发件箱项为 `notNeeded`；升级不会补写历史邮件。
+
+### 已发送副本的目标文件夹身份
+
+`0051_sent_copy_generation.sql` 增加 `copy_remote_name` 和 `copy_target_uid_validity`。有待写入的 IMAP 副本在入队时记录已知目标名和 UIDVALIDITY，尚未知的世代在首次远端检查时固定。升级 v50 时用已有 APPENDUID 或目标文件夹的已知世代补齐；升级前从未记录过的历史世代无法追溯。v50 迁移及其校验和保持原样。
+
+### 签名的编辑来源
+
+`0053_signature_editor_mode.sql` 为 `signatures` 增加 `editor_mode TEXT NOT NULL DEFAULT 'visual'`（`visual` / `source`），记录签名由可视化编辑器还是 HTML 源码编辑器保存。已有签名都记为 `visual`，继续按写信区白名单清洗；旧版本忽略这一列，能正常读取，保存时按可视化签名处理。保存请求省略该字段时，更新保留库中原值，新建记为 `visual`。
+
+### 本地优先所有权、统一本地铸号器与退役日志
+
+`0054_local_first_ownership.sql` 在不重建 `accounts` 与 `messages` 根表的前提下增量扩展本地优先字段与侧表：
+
+- 为 `accounts` 增加 `protocol_kind TEXT` 并以既有 `mail_backend` 回填；读路径统一经 `COALESCE(protocol_kind, mail_backend)` 解析，后续新增协议或本机容器时在旧列 `mail_backend` 写 `'imapSmtp'` 占位。
+- 为 `folders` 增加 `origin TEXT NOT NULL DEFAULT 'remote'`（`remote` / `local`），同步枚举、历史回填与 `replace_folders` 仅处理 `origin = 'remote'` 文件夹。
+- 新建 `folder_seq(folder_id, generation, highest_uid)` 作为非 UID 协议与本机文件夹的唯一单调铸号器；将 `ews_folder_state` 中已有的 EWS 水位迁入 `folder_seq`（`generation = 1`），并清空保留 `ews_folder_state` 为空表（不 `DROP`），保证每次启动的 `verify_required_tables` 对历史迁移 `0034` 持续通过。
+- 为 `messages` 增加 `sync_link_state`（`linked` / `detached` / `local_only`，默认 `linked`）与 `body_retention`（`cache` / `pinned` / `authoritative`，默认 `cache`），并为 `message_bodies(raw_sha256)` 建立索引。
+- 新建 `blob_retirements(raw_sha256, reason, retired_at)` 记录正常业务删除产生的待回收哈希，供启动时 `recover_bodies()` 区分确认退役文件与需移入 `blobs/orphans/<YYYYMMDD>/` 隔离区的异常孤儿文件。
+
+该迁移只加列、加表与加索引，已有账号、邮件与缓存保持原义；旧版应用按 `user_version` 前向迁移规则拒绝打开更高版本数据库。
+
+### 搜索正文覆盖统计部分索引
+
+`0055_search_docs_body_index.sql` 为 `search_docs` 建立部分索引 `search_docs_with_body`（`email_id`，仅 `has_body = 1` 的行），使邮件列表 `email_coverage` 统计已索引正文数量时直接读取有正文的索引项，避免在多文件夹视图下全扫 `messages` 或仅含信头的 `search_docs` 行；不新增表，不改已有数据。
+
+### 本地导入批次
+
+`0056_import_batches.sql` 新增 `import_batches(id, account_id, folder_id, created_at, finished_at, undone_at, total_count, imported_count, duplicate_count, failed_count)`，并为 `messages` 增加可空的 `import_batch_id`（`REFERENCES import_batches ON DELETE SET NULL`，删除批次历史不会删除邮件），建立 `messages(import_batch_id)` 部分索引。`.eml` / mbox 导入在同一本机容器内按 `raw_sha256` 去重；撤销批次删除该批次创建的全部邮件，并把不再被任何消息引用的正文哈希写入 `blob_retirements`，由启动清理统一回收。该迁移只加表与可空列，旧版应用按前向规则拒绝打开更高版本数据库。
+
+### 发件箱定时发送时间
+
+`0057_outbox_scheduled_at.sql` 为 `outbox` 增加可空的 `scheduled_at TEXT`，用于记录定时发送邮件的目标时间（RFC 3339 UTC），与撤销发送延迟及自动重试退避使用的 `not_before` 区分开来。已有发件箱行保持为 `NULL`，行为不变；旧版应用按前向迁移规则拒绝打开更高版本数据库。
+
+### 邮件延后提醒（仅本机）
+
+`0058_message_snoozes.sql` 新建 `message_snoozes(account_id, mailbox_source_id, archive_key, snoozed_at, snoozed_until, awakened_at, reminder_dismissed)` 及部分索引 `message_snoozes_due(snoozed_until)`（仅 `snoozed_until IS NOT NULL` 的行）。键与 `message_archives` 对齐，按账号、邮箱来源和 `Message-ID`（无头时按本地 id）标识收件箱邮件，跨 `UIDVALIDITY` 重置保留，账号删除时级联清理。活跃延后期间 `snoozed_until` 非空；到期唤醒后置空 `snoozed_until`、写入 `awakened_at` 并保持 `reminder_dismissed = 0`，以便邮件回到收件箱“今天”顶部并显示待处理提醒，打开或操作后置 `reminder_dismissed = 1` 且保留 `awakened_at`。不改已有表与数据；旧版应用按前向迁移规则拒绝打开更高版本数据库。
+
+## 4. 版本与执行规则
+
+### 4.1 沿用 v1 记录格式
+
+继续使用当前两处记录：
+
+```sql
+PRAGMA user_version;
+SELECT version, checksum FROM schema_migrations ORDER BY version;
+```
+
+`schema_migrations(version, checksum)` 是已执行历史，`user_version` 是末个已提交版本；两者必须一致。描述保存在静态清单中，不为增加历史记录的时间、描述或耗时字段另建无业务必要的迁移。
+
+现有 `schema.sql` 原字节迁入 `0001_account_configuration.sql`，包括空白和换行。保留原 checksum 算法，不重新格式化、正规化或重写初始 SQL。v1 SQL 已包含创建 `schema_migrations` 的语句，执行器不能提前创建同名表。
+
+数据库版本与应用发布版本、账号 `revision`、凭证 `generation` 分别管理。一次程序发布可以没有数据库迁移。
+
+### 4.2 打开数据库
+
+1. 校验内置迁移清单，取得 user-data-dir 的现有独占锁，再打开数据库。
+2. 启用连接级外键与 busy timeout，读取 `user_version` 和可用的迁移历史。
+3. 版本为 0 且不存在用户定义的 schema 对象时，认定为空库；非空无版本数据库拒绝打开，不自动接管或重建。
+4. 已有库的历史必须恰好等于内置清单的一个完整前缀：版本和 checksum 逐项相同，末项等于 `user_version`。更高版本、未知版本、缺项、缺表、校验不符或两处版本不一致，均返回 `storageIncompatible`。
+5. 完整历史通过检查后，设置并核对 WAL / FULL，按清单执行余下迁移。所有已应用项先校验完，再开始新迁移。
+6. 存储准备成功后，继续已有 `AccountService::open` 的凭证 journal 恢复；全部必要准备成功才返回服务。
+
+checksum 证明迁移文件与已记录历史一致，不代表已经检测出所有人为改表或数据库损坏。完整结构审计和健康检查不在本轮内。
+
+### 4.3 每步迁移
+
+每一步使用一个 `IMMEDIATE` 事务：执行 SQL → 写入该版本及 checksum → 更新 `user_version` → 提交。空库的第一步在同一事务内创建业务表和迁移表，再写入版本 1。
+
+任一步失败，回滚该步的结构、数据、历史记录和版本更新，停止初始化。前面已提交的步骤保留；下次启动重新核对历史，再从尚未执行的步骤继续。这不承诺退回整个升级之前的版本。
+
+迁移 SQL 只负责该版本的结构或数据变更，不得自行 `BEGIN` / `COMMIT` / `ROLLBACK`，不得自行改写迁移历史和 `user_version`，也不得关闭外键、执行不能纳入该事务的 `VACUUM` 等操作。v1 创建历史表是兼容现有数据库的明确特例。迁移不读写 SecretStore、不访问网络；未来涉及秘密格式变化时另行设计跨存储协议。
+
+发布后只追加迁移，不修改旧 SQL。后续若改变持久化 journal 的结构，还必须兼容或迁移旧 journal 内容，不能只改业务表后让启动恢复无法读取已有意图。
+
+### 4.4 非 SQL 的启动外迁
+
+有的数据变更无法在一段 SQL 里完成，因为它要把字节写进迁移事务之外的文件（内容寻址 blob 存储：临时文件、同步、原子重命名）。v14 起 `Storage::open` 在迁移之后、启动恢复和任何 worker 之前运行一个外迁步骤（`Storage::migrate_outbox_snapshots`），把 `outbox.mime` 里的旧快照写成 blob，再在短事务里写入哈希与大小并清空该列。
+
+规则：
+
+- 外迁是**幂等**的：字节先落盘并同步，之后才更新行；崩溃时这一行要么仍是旧行，要么已经是新行，下次启动继续，不会重复写或丢失。已经迁移过的行不再选中。
+- 外迁不清空、不改写迁移历史与 `user_version`，也不替迁移做结构变更；结构仍由编号 SQL 负责。
+- 外迁失败使启动进入 `Failed`（可重试），不开放业务；不会带着半迁移的数据继续发送。
+- 外迁必须排在启动 GC 之前：GC 把新写入的哈希当作存活引用，顺序颠倒会删掉刚外迁的 blob。
+- 新增这类步骤时，在本文档记录它的顺序、幂等依据与失败表现，并同步 `core/src/storage/mod.rs` 的 `open` 顺序。
+
+## 5. 桌面启动与服务所有权
+
+Tauri 宿主在启动装配时立即建立 `Initializing` 状态并主动启动准备任务；无需前端请求来触发。应用窗口可以先显示启动页，账号界面保持未挂载。只在应用 `setup` 中派发任务后立即返回，不足以保证业务未提前进入，因此必须实现明确的状态控制。
+
+```mermaid
+flowchart TD
+    A[宿主启动：Initializing] --> B[后台取得目录锁并打开数据库]
+    B --> C[校验历史并执行待应用迁移]
+    C --> D[恢复必要的凭证 journal]
+    D --> E[发布完整服务：Ready]
+    E --> F[挂载账号界面并允许业务调用]
+    B -->|失败| G[Failed：显示启动错误]
+    C -->|失败| G
+    D -->|失败| G
+    G -->|允许且用户重试| A
+```
+
+`AccountService::open` 和所有 SQLite / 凭据库操作在阻塞工作线程运行。状态查询使用短时状态锁，不等待初始化持有的长时间锁；只有完整服务可用时才原子发布 `Ready` 与服务引用。业务执行继续串行访问同一个服务。
+
+`Ready` 表示本地核心完成必要准备，不表示邮箱联网、密码有效或系统凭据库以后永远可用。已有 journal 中不影响配置可用性的旧凭证延迟清理失败，继续采用当前非阻断语义；不增加“启动时读取全部密码”的全面凭据探测。必要 journal 恢复遇到凭据库不可用时进入 `Failed`，解锁后可以重试。
+
+### 状态转换与重试
+
+| 状态 | 服务与调用规则 | 允许的后续变化 |
+| --- | --- | --- |
+| `Initializing` | 不暴露半初始化服务，业务 IPC 立即拒绝 | `Ready` 或 `Failed` |
+| `Ready` | 唯一服务持有目录锁；业务可调用 | 本轮运行期间不重新初始化 |
+| `Failed` | 本次临时连接与目录锁在工作结束后释放，保存脱敏错误 | 允许的手动重试转为 `Initializing` |
+
+同一进程最多一个初始化任务。状态切换和任务派发由宿主协调；重复重试请求在 `Initializing` 时返回当前状态，在 `Ready` 时也只返回状态，不再打开数据库。任务执行完成或确认失败前，不允许启动下一次尝试；后台任务 panic / JoinError 也必须转为 `Failed`，不能永远显示加载。
+
+普通账号命令不再懒初始化，不排队等待启动完成后悄悄执行。退出时不派发新重试；服务与目录锁遵循进程生命周期释放，不靠删除锁文件解除占用。
+
+## 6. 启动 IPC 与前端边界
+
+以下接口已使用现有 `ApiResult<T>` 封装并注册到 Tauri；`StartupStatus` 与错误类型由 core 生成 TypeScript 契约，状态转换和服务所有权仍由 desktop 管理。
+
+| MailxClient 方法 | Tauri 命令 | 行为 |
+| --- | --- | --- |
+| `getStartupStatus()` | `app_get_startup_status`，无参数 | 返回当前快照，不触发初始化 |
+| `retryStartup()` | `app_retry_startup`，无参数 | 按状态允许启动一次重试，立即返回当前快照，不等待迁移完成 |
+
+快照采用互斥类型，`revision` 在当前宿主进程内每次状态转换单调递增：
+
+```ts
+type StartupStatus =
+  | { state: "initializing"; revision: number }
+  | { state: "ready"; revision: number }
+  | { state: "failed"; revision: number; error: AppError; canRetry: boolean };
+```
+
+`Failed` 是成功取得的启动状态，不是状态查询本身通信失败。`canRetry` 由宿主决定：读写暂不可用、目录被占用、凭据库暂不可用等错误允许用户处理原因后重试；历史或版本不兼容不提供原地重试，也不提供跳过迁移按钮。即使客户端直接调用重试命令，`canRetry=false` 时也只返回原状态，不派发任务。任务异常按固定 `internal` 错误处理，可手动重试；没有自动循环重试。
+
+两个启动命令只允许本地可信 main 窗口，沿用 URL / capability / 参数解析检查。业务准入放在共用宿主执行入口，账号和邮件业务命令在 `Initializing` / `Failed` 时返回 `coreNotReady`；前端通过状态接口获取原因。各业务命令仍按主窗口 / 写信窗口能力分别授权，来源校验在准入检查前执行。客户端不能自报 Ready、选择目录或访问迁移表及 SQL。
+
+前端启动边界先查询快照，只在 `Initializing` 时以约 500 ms 间隔继续查询，同时最多一个状态请求在途；达到 `Ready` 或 `Failed` 后停止。重试命令返回 `Initializing` 后恢复轮询；如果重试响应丢失，先重新查询快照，不盲目再次派发重试。查询传输失败显示通信错误并提供再次查询，不误报迁移失败或就绪。旧响应按 `revision` 丢弃；组件卸载使在途响应失效。WebView 刷新重新读快照，不能重新触发建库。本轮不增加依赖一次性事件的通知机制。
+
+`Ready` 前不挂载账号页面、不执行账号列表 effect；启动页由 shadcn 组件组成，不显示假进度。失败页展示固定脱敏原因、按 `canRetry` 显示重试操作，用户也可关闭窗口退出。界面不展示 SQL、原始错误堆栈、绝对路径、凭证或账号内容。普通浏览器的开发模式使用合成 mock，生产构建提示需要桌面应用；两者均不打开桌面数据库或访问真实凭据。
+
+当前同步、正文与预览下载、发送队列和本地 MCP 已接入宿主生命周期，均在本地核心准备完成后启动；数据库准备失败时不启动邮件任务或 MCP 服务。后续新增后台任务沿用同一准入条件。
+
+## 7. 实施顺序与基本验收
+
+实施顺序：先迁移模块及 v1 兼容，再宿主主动初始化和业务准入，随后接入生成的启动 DTO / IPC 与前端启动边界，最后同步实际行为文档。当前账号读写语义保持不变。
+
+| 基本验收 | 要证明的结果 |
+| --- | --- |
+| 新目录启动 | 自动按生产清单建库，核心就绪后才开放业务页面 |
+| 已有 v1 启动 | 使用保留的 v1 样本及合成账号，原 checksum、账号 ID、配置、凭证引用和待恢复 journal 保持兼容 |
+| 多步与重复启动 | 测试清单验证按序执行与重开不重复；生产清单只因实际结构变更追加版本 |
+| 失败步原子性 | 一例中途失败证明该步 SQL、历史行和 `user_version` 同时回滚，之前步骤保留，后续步骤不执行 |
+| 历史拒绝 | 现有 checksum / 更高版本保护继续通过，并检查历史缺项或两处版本不一致时不会继续迁移 |
+| 启动准入 | 可控的慢初始化和失败状态下，账号组件未挂载，直接业务 IPC 也不能调用服务；成功后才可用 |
+| 重试与刷新 | 并发点击只有一个任务；状态查询保持响应，异常可进入 Failed，WebView 刷新不重复初始化 |
+
+上述是迁移执行器及启动边界的最小正确性验证，不是完整的历史升级、平台或灾难恢复矩阵。测试使用独立临时目录和合成数据；已有真实用户数据库不作为测试输入。实际实现完成前不标记这些验收已通过。
+
+## 8. 后续扩展
+
+一致性备份与恢复、版本发布升级矩阵、数据库损坏诊断、长迁移进度及大数据量性能另行设计。不得把本轮逐步事务成功表述为“已具备完整升级保障”。相关长期要求仍见[存储与搜索](storage-search.md#6-迁移与恢复)；凭证恢复遵循[账号配置的一致性协议](account-configuration.md#4-sqlite-与凭据库的一致性)。
