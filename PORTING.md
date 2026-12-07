@@ -61,7 +61,7 @@ MailX 桌面端由三块组成：Rust 核心 `core`、Tauri 宿主 `desktop`、R
 ## 6. 还没做好（请按这个预期使用）
 
 - **AI 设置面板**：服务商列表、模型选择仍按桌面宽度排版，手机竖屏会溢出，需要重做
-- **后台保活**：已加前台服务，但「杀掉后台后是否仍收信」「最近任务里能否看到应用」仍在验证
+- **后台收信**：Android 会冻结离开前台的进程，新邮件可能延迟甚至收不到，需要把应用切回前台才会同步；已加前台服务，但各家 ROM 的省电策略不同（vivo/小米/华为尤其激进），无法保证后台常驻
 - **桌面独占功能**：托盘、开机自启、应用内更新、多窗口/独立写信窗、任务栏角标 —— Android 上按 Unsupported 降级
 - **未移植**：OAuth（Gmail 只能用应用专用密码）、服务器端、Web 宿主、内置 AI 的完整链路
 - **逐项验证不全**：附件、内嵌图片、搜索、翻译、日历邀请等尚未在多个服务商上逐一验证
@@ -86,6 +86,7 @@ cd src-tauri && node ../node_modules/@tauri-apps/cli/tauri.js android build --ap
 - 自行签名：在仓库 Secrets 里配置 `ANDROID_KEYSTORE_BASE64`（keystore 的 base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`，workflow 会自动签名；没配就跳过签名
 - 换签名后安卓会拒绝覆盖安装，需要卸载重装（本地数据会被清空）
 - 不要安装来路不明的「升级包」；本仓库的包只从 Releases / Actions 产物获取
+- **凭据存储**：Android 没有可直接调用的系统钥匙串，邮箱密码与 OAuth token 以 0600 权限存放在应用私有目录的 `secrets.json`，依赖 Android 应用沙箱保护，**没有进 Keystore**。设备已 root 或应用被调试时可被读取
 
 ## 9. 向上游反馈
 
